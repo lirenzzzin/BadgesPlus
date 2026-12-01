@@ -4,28 +4,20 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import * as DataStore from "@api/DataStore";
 import { Logger } from "@utils/Logger";
 import { findByPropsLazy } from "@webpack";
 import { FluxDispatcher, GuildMemberCountStore, GuildMemberStore } from "@webpack/common";
 
 const logger = new Logger("BadgesPlus");
-
-// Módulo de ações de membro do gateway (o mesmo que a lista de membros do Discord usa).
-// Gateway member action module (the same one Discord's member list uses).
 const GuildActions = findByPropsLazy("requestMembers", "requestMembersById") as {
     requestMembers?: (guildId: string, query?: string, limit?: number, includePresences?: boolean) => void;
 } | undefined;
 
-// Caracteres usados para "fatiar" a busca, igual à busca da lista de membros do Discord.
-// Characters used to "slice" the search, like Discord's own member list search.
-const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789._-";
-const PAGE = 100;
-const MAX_DEPTH = 3;
-const REQUEST_BUDGET = 12000; // teto de segurança / safety cap
-const CONCURRENCY = 4; // requisições em voo ao mesmo tempo / requests in flight at once
-const SETTLE_MS = 800; // tempo esperando os chunks de cada consulta / wait per query
-const ALL_IDLE_MS = 1500; // janela ociosa da requisição "todos os membros"
-const ALL_TIMEOUT_MS = 45000; // teto da requisição "todos os membros"
+const MEMBERS_SELECTOR = 'div[class*="members_"]';
+const MAX_MS = 20 * 60 * 1000; // teto de tempo por varredura / per-scan time cap
+const ZERO_GROWTH_PASSES = 2; // voltas sem gente nova antes de parar / empty passes before stopping
+const PLATEAU_MIN_GROWTH = 40; // abaixo disso a lista já saturou / below this the list has plateaued
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -41,54 +33,169 @@ export interface MemberScanController {
     cancel(): void;
 }
 
+export interface MemberScanOptions {
+    /** Teto de espera por cada faixa nova da lista / max wait per new list range */
+    maxStepWaitMs?: number;
+}
+
 const activeScans = new Set<MemberScanController>();
+const activeGuildScans = new Map<string, MemberScanController>();
 
 export function cancelAllMemberScans() {
     for (const scan of activeScans) scan.cancel();
+}
+
+export function isScanningGuild(guildId: string) {
+    return activeGuildScans.has(guildId);
 }
 
 export function loadedMemberCount(guildId: string) {
     return GuildMemberStore.getMemberIds(guildId).length;
 }
 
-interface Probe {
-    query: string;
-    hits: number;
-    lastAt: number;
+// Busca no servidor inteiro pelo gateway (op 8), uma por vez e com intervalo.
+// O BFS antigo saturava; aqui é só uma consulta por vez, disparada pelo filtro.
+// Server-wide search via gateway (op 8), one at a time with a gap. The old BFS saturated;
+// this is a single query at a time, triggered by the filter.
+const SEARCH_GAP_MS = 2500;
+let searchChain: Promise<void> = Promise.resolve();
+let lastSearchAt = 0;
+
+function requestMembersPage(guildId: string, query: string, limit = 100) {
+    try {
+        if (GuildActions?.requestMembers) {
+            GuildActions.requestMembers(guildId, query, limit, false);
+            return;
+        }
+
+        FluxDispatcher.dispatch({
+            type: "GUILD_MEMBERS_REQUEST",
+            guildId,
+            guildIds: [guildId],
+            query,
+            limit,
+            presences: false
+        });
+    } catch (e) {
+        logger.error("Falha na busca de membros / member search failed", e);
+    }
+}
+
+export function searchGuildMembers(guildId: string, query: string, limit = 100): Promise<void> {
+    const q = query.trim();
+    if (q.length < 2) return Promise.resolve();
+
+    searchChain = searchChain.then(async () => {
+        const wait = SEARCH_GAP_MS - (Date.now() - lastSearchAt);
+        if (wait > 0) await sleep(wait);
+        lastSearchAt = Date.now();
+        requestMembersPage(guildId, q, limit);
+    }).catch(() => { });
+
+    return searchChain;
+}
+
+// A lista de membros para de carregar por volta de ~2.400 membros (limite do próprio cliente).
+// A varredura profunda usa a busca do gateway (op 8) por prefixo: uma consulta por vez, com pausa,
+// cobrindo 1 e 2 caracteres. É lenta, mas é o que passa do teto da lista.
+// The member list stops around ~2,400 members (the client's own cap). The deep scan uses the
+// gateway search (op 8) by prefix: one query at a time with a gap, covering 1 and 2 characters.
+// It's slow, but it's what gets past the list cap.
+const DEEP_CHARS = [..."abcdefghijklmnopqrstuvwxyz0123456789._"];
+const DEEP_GAP_MS = 800;
+const DEEP_MAX_MS = 40 * 60 * 1000;
+const DEEP_KEY = "BadgesPlus:deepScan:v1:";
+const DEEP_SAVE_EVERY = 20;
+const DEEP_DONE_KEY = "BadgesPlus:deepScanDone:v1:";
+const DEEP_DONE_MAX_MS = 14 * 24 * 60 * 60 * 1000;
+
+export interface DeepScanOptions {
+    /** Intervalo entre consultas de prefixo / gap between prefix queries */
+    gapMs?: number;
+}
+
+interface DeepScanState {
+    nextIndex: number;
+}
+
+function deepKey(guildId: string) {
+    return `${DEEP_KEY}${guildId}`;
+}
+
+async function loadDeepIndex(guildId: string, length: number) {
+    try {
+        const state = await DataStore.get<DeepScanState>(deepKey(guildId));
+        if (state && Number.isInteger(state.nextIndex) && state.nextIndex > 0 && state.nextIndex < length) {
+            return state.nextIndex;
+        }
+    } catch { /* começa do zero / start over */ }
+    return 0;
+}
+
+function saveDeepIndex(guildId: string, nextIndex: number, length: number) {
+    const key = deepKey(guildId);
+    if (nextIndex >= length) {
+        void DataStore.del(key).catch(() => { });
+        return;
+    }
+    void DataStore.set(key, { nextIndex } satisfies DeepScanState).catch(() => { });
+}
+
+export async function isDeepScanFresh(guildId: string) {
+    try {
+        const finishedAt = await DataStore.get<number>(`${DEEP_DONE_KEY}${guildId}`);
+        return typeof finishedAt === "number" && Date.now() - finishedAt < DEEP_DONE_MAX_MS;
+    } catch {
+        return false;
+    }
+}
+
+function markDeepScanDone(guildId: string) {
+    void DataStore.set(`${DEEP_DONE_KEY}${guildId}`, Date.now()).catch(() => { });
+}
+
+let deepPrefixesCache: string[] | undefined;
+function deepPrefixes() {
+    if (deepPrefixesCache) return deepPrefixesCache;
+
+    const prefixes = [...DEEP_CHARS];
+    for (const first of DEEP_CHARS) {
+        for (const second of DEEP_CHARS) {
+            prefixes.push(first + second);
+        }
+    }
+
+    deepPrefixesCache = prefixes;
+    return prefixes;
 }
 
 /**
- * Puxa o máximo de membros possível direto do gateway. As requisições vão pro gateway (op 8),
- * não pra REST, então NÃO consomem o limite de perfil (que é o que as badges de Nitro usam) —
- * dá pra carregar membros e perfis em paralelo sem brigar pelo mesmo bucket.
- * Pulls as many members as possible straight from the gateway. Requests go to the gateway (op 8),
- * not REST, so they do NOT use the profile limit (the one the Nitro badges use) — members and
- * profiles can load side by side without fighting for the same bucket.
- *
- * Estratégia / strategy:
- *  1. Pede "todos os membros" de uma vez (query vazia). O Discord manda em chunks.
- *  2. Se ainda faltar gente, fatia por prefixo (a, b, ..., aa, ab, ...) em paralelo, aprofundando
- *     só quando uma página volta cheia (100), que é o sinal de que ainda tem gente naquele prefixo.
+ * Enumera os membros pelo gateway por prefixo. Uma consulta retorna até 100 membros; como a
+ * distribuição de nomes é espalhada, 1 e 2 letras cobrem a maior parte do servidor.
+ * Enumerates members through the gateway by prefix. One query returns up to 100 members; names
+ * are spread out, so 1 and 2 characters cover most of the server.
  */
-export function scanGuildMembers(
+export function deepScanMembers(
     guildId: string,
     onProgress: (progress: MemberScanProgress) => void,
-    gap = 300
+    options: DeepScanOptions = {}
 ): MemberScanController {
+    const existing = activeGuildScans.get(guildId);
+    if (existing) return existing;
+
     const controller: MemberScanController = {
         cancelled: false,
         cancel() { controller.cancelled = true; }
     };
     activeScans.add(controller);
+    activeGuildScans.set(guildId, controller);
 
     const total = (() => {
         try { return GuildMemberCountStore?.getMemberCount(guildId) ?? 0; } catch { return 0; }
     })();
 
-    const probes = new Map<string, Probe>();
     let loaded = loadedMemberCount(guildId);
     let lastEmit = 0;
-    let lastActivity = Date.now();
 
     const emit = (done: boolean) => {
         const now = Date.now();
@@ -102,130 +209,169 @@ export function scanGuildMembers(
         if (next > loaded) loaded = next;
     };
 
-    const dispatchProbe = (query: string) => {
-        const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-        probes.set(nonce, { query, hits: 0, lastAt: Date.now() });
-        try {
-            FluxDispatcher.dispatch({
-                type: "GUILD_MEMBERS_REQUEST",
-                guildId,
-                guildIds: [guildId],
-                query,
-                limit: query ? PAGE : 0,
-                presences: false,
-                includePresences: false,
-                nonce
-            });
-        } catch (e) {
-            probes.delete(nonce);
-            logger.error("Falha ao pedir membros / Failed to request members", e);
-        }
-    };
-
-    const requestAll = () => {
-        lastActivity = Date.now();
-        try {
-            // A busca vazia (todos os membros) precisa da ação nativa do cliente.
-            // The empty query (all members) needs the client's native action.
-            if (GuildActions?.requestMembers) {
-                GuildActions.requestMembers(guildId, "", 0, false);
-                return;
-            }
-        } catch (e) {
-            logger.error("Falha no pedido 'todos os membros' / Failed the all-members request", e);
-        }
-        // fallback: dispara pelo fluxo / fall back to flux
-        dispatchProbe("");
-    };
-
-    const onChunk = (e: any) => {
-        const gid = e?.guildId ?? e?.guild_id ?? e?.guildID;
-        if (gid && gid !== guildId) return;
-
-        lastActivity = Date.now();
-
-        const nonce = e?.nonce;
-        const hits = Array.isArray(e?.members)
-            ? e.members.length
-            : Array.isArray(e?.memberIds) ? e.memberIds.length : 0;
-        const probe = nonce != null ? probes.get(nonce) : undefined;
-        if (probe) {
-            probe.hits += hits;
-            probe.lastAt = Date.now();
-        }
-
-        refresh();
-        emit(false);
-    };
-
-    const onBatch = (e: any) => {
-        const chunks = Array.isArray(e?.chunks) ? e.chunks : [];
-        for (const chunk of chunks) onChunk(chunk);
-    };
-
-    FluxDispatcher.subscribe("GUILD_MEMBERS_CHUNK", onChunk);
-    FluxDispatcher.subscribe("GUILD_MEMBERS_CHUNK_BATCH", onBatch);
-
     void (async () => {
+        const gap = Math.max(300, options.gapMs ?? DEEP_GAP_MS);
+        const startedAt = Date.now();
+
         try {
-            // 1) todos os membros de uma vez / all members in one go
-            if (!controller.cancelled) {
-                requestAll();
-                const started = Date.now();
-                while (!controller.cancelled && Date.now() - started < ALL_TIMEOUT_MS) {
-                    await sleep(250);
-                    refresh();
-                    emit(false);
-                    if (total && loaded >= total) break;
-                    if (Date.now() - lastActivity >= ALL_IDLE_MS) break;
-                }
-            }
+            const prefixes = deepPrefixes();
+            let index = await loadDeepIndex(guildId, prefixes.length);
 
-            // 2) fatia por prefixo em paralelo / parallel prefix fan-out
-            const queue: string[] = CHARS.split("");
-            const seen = new Set(queue);
-            let budget = REQUEST_BUDGET;
-
-            while (!controller.cancelled && budget > 0 && (queue.length || probes.size)) {
+            for (; index < prefixes.length; index++) {
+                if (controller.cancelled || Date.now() - startedAt > DEEP_MAX_MS) break;
                 if (total && loaded >= total) break;
 
-                // mantém CONCURRENCY consultas em voo / keep CONCURRENCY queries in flight
-                while (probes.size < CONCURRENCY && queue.length && budget-- > 0 && !controller.cancelled) {
-                    dispatchProbe(queue.shift()!);
-                    await sleep(Math.max(50, Math.round(gap / CONCURRENCY)));
+                requestMembersPage(guildId, prefixes[index], 100);
+                await sleep(gap);
+                refresh();
+                emit(false);
+
+                if ((index + 1) % DEEP_SAVE_EVERY === 0) {
+                    saveDeepIndex(guildId, index + 1, prefixes.length);
+                }
+            }
+
+            const completed = index >= prefixes.length || (total > 0 && loaded >= total);
+            saveDeepIndex(guildId, completed ? prefixes.length : index, prefixes.length);
+            if (completed) markDeepScanDone(guildId);
+
+            logger.info(`Varredura profunda: ${loaded}/${total} (${completed ? "completa" : `parou em ${index}`})`);
+            emit(true);
+        } finally {
+            activeScans.delete(controller);
+            if (activeGuildScans.get(guildId) === controller) activeGuildScans.delete(guildId);
+        }
+    })();
+
+    return controller;
+}
+
+// A lista de membros do Discord carrega em FAIXAS conforme você rola (é o mesmo mecanismo do
+// cliente, então não passa pelo rate limit da API). A busca do gateway (op 8) saturava e ainda
+// ajudava a tomar limite — por isso a varredura agora é só a rolagem.
+// Discord's member list loads in RANGES as you scroll (the client's own mechanism, so it doesn't go
+// through the API rate limit). The gateway search (op 8) saturated and even helped hit the limit —
+// so the scan is now scroll-only.
+
+function getMemberListEl(): HTMLElement | null {
+    const el = document.querySelector(MEMBERS_SELECTOR);
+    return el instanceof HTMLElement && el.scrollHeight > el.clientHeight ? el : null;
+}
+
+function ensureMemberListOpen() {
+    if (getMemberListEl()) return;
+    const btn = document.querySelector(
+        '[aria-label="Show Member List"], [aria-label="Mostrar lista de membros"], [aria-label*="Member List"], [aria-label*="lista de membros"]'
+    );
+    if (btn instanceof HTMLElement) btn.click();
+}
+
+/**
+ * Carrega o máximo de membros varrendo a lista de membros de cima a baixo. Para sozinho quando uma
+ * volta inteira não traz gente nova, e o botão Parar interrompe na hora.
+ * Loads as many members as possible by sweeping the member list top to bottom. It stops on its own
+ * when a full pass brings nobody new, and the Stop button halts it immediately.
+ */
+export function scanGuildMembers(
+    guildId: string,
+    onProgress: (progress: MemberScanProgress) => void,
+    options: MemberScanOptions = {}
+): MemberScanController {
+    const existing = activeGuildScans.get(guildId);
+    if (existing) return existing;
+
+    const controller: MemberScanController = {
+        cancelled: false,
+        cancel() { controller.cancelled = true; }
+    };
+    activeScans.add(controller);
+    activeGuildScans.set(guildId, controller);
+
+    const total = (() => {
+        try { return GuildMemberCountStore?.getMemberCount(guildId) ?? 0; } catch { return 0; }
+    })();
+
+    let loaded = loadedMemberCount(guildId);
+    let lastEmit = 0;
+
+    const emit = (done: boolean) => {
+        const now = Date.now();
+        if (!done && now - lastEmit < 200) return;
+        lastEmit = now;
+        onProgress({ loaded, total, done, cancelled: controller.cancelled });
+    };
+
+    const refresh = () => {
+        const next = loadedMemberCount(guildId);
+        if (next > loaded) loaded = next;
+    };
+
+    const onChunk = () => { refresh(); emit(false); };
+    FluxDispatcher.subscribe("GUILD_MEMBERS_CHUNK", onChunk);
+    FluxDispatcher.subscribe("GUILD_MEMBERS_CHUNK_BATCH", onChunk);
+
+    void (async () => {
+        const startedAt = Date.now();
+        const maxStepWait = Math.max(150, options.maxStepWaitMs ?? 1200);
+        let pos = 0;
+        let emptyPasses = 0;
+        let lastCount = loaded;
+
+        try {
+            ensureMemberListOpen();
+            await sleep(700);
+
+            while (!controller.cancelled && Date.now() - startedAt < MAX_MS) {
+                if (total && loaded >= total) break;
+
+                const el = getMemberListEl();
+                if (!el) {
+                    ensureMemberListOpen();
+                    await sleep(500);
+                    refresh();
+                    emit(false);
+                    continue;
                 }
 
-                await sleep(120);
+                const max = el.scrollHeight - el.clientHeight;
+                const before = el.scrollHeight;
+                el.scrollTop = Math.min(pos, max);
 
-                const now = Date.now();
-                for (const [nonce, probe] of [...probes]) {
-                    if (now - probe.lastAt < SETTLE_MS) continue;
-                    probes.delete(nonce);
-                    // página cheia = ainda tem gente nesse prefixo; desce um nível
-                    // full page = there are still people with that prefix; go deeper
-                    if (probe.query && probe.hits >= PAGE && probe.query.length < MAX_DEPTH) {
-                        for (const char of CHARS) {
-                            const next = probe.query + char;
-                            if (!seen.has(next)) {
-                                seen.add(next);
-                                queue.push(next);
-                            }
-                        }
-                    }
+                // Espera a próxima faixa carregar (a lista cresce) em vez de dormir um tempo fixo.
+                // Isso carrega mais rápido quando a rede responde e evita desperdício quando não.
+                // Waits for the next range to load (the list grows) instead of a fixed sleep. That's
+                // faster when the network responds and avoids waste when it doesn't.
+                const waitStart = Date.now();
+                while (!controller.cancelled && Date.now() - waitStart < maxStepWait) {
+                    await sleep(Math.min(90, maxStepWait));
+                    if (el.scrollHeight > before) break;
                 }
 
                 refresh();
                 emit(false);
+
+                pos += Math.max(120, Math.floor(el.clientHeight * 0.75));
+
+                if (pos > max) {
+                    // deu a volta: a lista chegou no fim / reached the end, looping back
+                    pos = 0;
+                    const grew = loaded - lastCount;
+                    lastCount = loaded;
+                    if (grew < PLATEAU_MIN_GROWTH) {
+                        if (++emptyPasses >= ZERO_GROWTH_PASSES) break;
+                    } else {
+                        emptyPasses = 0;
+                    }
+                }
             }
 
-            // deixa os últimos chunks chegarem / let the last chunks land
-            await sleep(SETTLE_MS);
-            refresh();
+            logger.info(`Varredura de membros: ${loaded}/${total}`);
             emit(true);
         } finally {
             FluxDispatcher.unsubscribe("GUILD_MEMBERS_CHUNK", onChunk);
-            FluxDispatcher.unsubscribe("GUILD_MEMBERS_CHUNK_BATCH", onBatch);
+            FluxDispatcher.unsubscribe("GUILD_MEMBERS_CHUNK_BATCH", onChunk);
             activeScans.delete(controller);
+            if (activeGuildScans.get(guildId) === controller) activeGuildScans.delete(guildId);
         }
     })();
 
